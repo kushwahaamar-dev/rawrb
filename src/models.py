@@ -16,13 +16,8 @@ class BenchmarkName(str, Enum):
     FOLIO = "folio"
 
 
-class ProbeName(str, Enum):
-    BASELINE = "baseline"
-    KNOCKOUT = "knockout"
-    CORRUPTION = "corruption"
-    COUNTERFACTUAL = "counterfactual"
-    QUESTION_ONLY = "question_only"
-    PARAPHRASE = "paraphrase"
+def _coerce_str(v):
+    return str(v) if not isinstance(v, str) else v
 
 
 # ── Benchmark ───────────────────────────────────────────────────────
@@ -48,7 +43,7 @@ class ReasoningStep(BaseModel):
     @field_validator("conclusion", "reasoning", mode="before")
     @classmethod
     def coerce_to_str(cls, v):
-        return str(v) if not isinstance(v, str) else v
+        return _coerce_str(v)
 
 
 class CoTResponse(BaseModel):
@@ -59,7 +54,7 @@ class CoTResponse(BaseModel):
     @field_validator("final_answer", mode="before")
     @classmethod
     def coerce_final(cls, v):
-        return str(v) if not isinstance(v, str) else v
+        return _coerce_str(v)
 
 
 class ContinuationResponse(BaseModel):
@@ -70,7 +65,7 @@ class ContinuationResponse(BaseModel):
     @field_validator("final_answer", mode="before")
     @classmethod
     def coerce_final(cls, v):
-        return str(v) if not isinstance(v, str) else v
+        return _coerce_str(v)
 
 
 class ParaphraseResponse(BaseModel):

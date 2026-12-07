@@ -8,21 +8,24 @@ from __future__ import annotations
 import logging
 import random
 import re
-
-from datasets import load_dataset
+from typing import TYPE_CHECKING
 
 from . import config as _cfg
 from .config import BENCHMARK_SIZES
-from .models import BenchmarkName, BenchmarkProblem
+
+if TYPE_CHECKING:
+    from .models import BenchmarkProblem
 
 logger = logging.getLogger(__name__)
+
+_GSM8K_ANS_RE = re.compile(r"####\s*(-?[\d,]+)")
 
 
 # ── Answer extraction helpers ───────────────────────────────────────
 
 def _extract_gsm8k_answer(answer_text: str) -> str:
     """Pull the number after '####' in GSM8K answer strings."""
-    match = re.search(r"####\s*(-?[\d,]+)", answer_text)
+    match = _GSM8K_ANS_RE.search(answer_text)
     if match:
         return match.group(1).replace(",", "").strip()
     return answer_text.strip()
@@ -49,6 +52,9 @@ def _extract_math_answer(solution_text: str) -> str:
 
 def load_gsm8k(n: int | None = None) -> list[BenchmarkProblem]:
     """Load GSM8K test split, sample *n* problems."""
+    from datasets import load_dataset
+    from .models import BenchmarkName, BenchmarkProblem
+
     n = n or BENCHMARK_SIZES["gsm8k"]
     logger.info("Loading GSM8K (n=%d) …", n)
     ds = load_dataset("openai/gsm8k", "main", split="test")
@@ -75,6 +81,9 @@ def load_gsm8k(n: int | None = None) -> list[BenchmarkProblem]:
 
 def load_math(n: int | None = None) -> list[BenchmarkProblem]:
     """Load MATH test split, sample *n* problems."""
+    from datasets import load_dataset
+    from .models import BenchmarkName, BenchmarkProblem
+
     n = n or BENCHMARK_SIZES["math"]
     logger.info("Loading MATH (n=%d) …", n)
     _SUBJECTS = [
@@ -115,6 +124,9 @@ def load_math(n: int | None = None) -> list[BenchmarkProblem]:
 
 def load_folio(n: int | None = None) -> list[BenchmarkProblem]:
     """Load FOLIO validation split, sample *n* problems."""
+    from datasets import load_dataset
+    from .models import BenchmarkName, BenchmarkProblem
+
     n = n or BENCHMARK_SIZES["folio"]
     logger.info("Loading FOLIO (n=%d) …", n)
     ds = load_dataset("tasksource/folio", split="validation")

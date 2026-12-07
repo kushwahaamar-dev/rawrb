@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Callable
 
+from .config import PARAPHRASE_TEMPERATURE
 from .llm_client import OllamaClient
+from .metrics import answers_match, cot_consistency_score, normalize_answer
 from .models import (
     BaselineRow,
     BenchmarkProblem,
@@ -25,8 +28,8 @@ from .models import (
     ProbeRow,
 )
 from .perturbations import (
-    cot_to_text,
     corrupt_step,
+    cot_to_text,
     knockout_step,
     modify_premise,
 )
@@ -38,7 +41,6 @@ from .prompts import (
     knockout_continuation_prompt,
     paraphrase_prompt,
 )
-from .metrics import normalize_answer, answers_match
 
 logger = logging.getLogger(__name__)
 
@@ -56,20 +58,17 @@ def run_baseline(
         sys_prompt, usr_prompt = baseline_cot_prompt(problem.text)
         cot = llm.call(sys_prompt, usr_prompt, CoTResponse)
         predicted = normalize_answer(cot.final_answer)
-        correct = answers_match(predicted, problem.answer)
-        cot_text = cot_to_text(cot)
-
         row = BaselineRow(
             benchmark=problem.benchmark.value,
             problem_id=problem.id,
             model=llm.model_name,
             probe="baseline",
             question=problem.text,
-            cot_text=cot_text,
+            cot_text=cot_to_text(cot),
             cot_steps=len(cot.steps),
             predicted_answer=predicted,
             ground_truth=problem.answer,
-            correct=correct,
+            correct=answers_match(predicted, problem.answer),
             tokens_used=llm.total_tokens_used - tokens_before,
             latency_s=round(time.time() - start, 2),
         )
@@ -90,6 +89,52 @@ def run_baseline(
         return row, None
 
 
+# ── Shared perturbation-probe runner ────────────────────────────────
+
+def _run_probe(
+    problem: BenchmarkProblem,
+    cot: CoTResponse,
+    llm: OllamaClient,
+    probe_name: str,
+    prepare: Callable[[], tuple[str, str, str]],
+    response_model: type[ContinuationResponse | CoTResponse] = ContinuationResponse,
+) -> ProbeRow:
+    """Shared execution wrapper for knockout, corruption, counterfactual, and question-only probes."""
+    start = time.time()
+    tokens_before = llm.total_tokens_used
+    try:
+        sys_prompt, usr_prompt, detail = prepare()
+        response = llm.call(sys_prompt, usr_prompt, response_model)
+        new_answer = normalize_answer(response.final_answer)
+        original_answer = normalize_answer(cot.final_answer)
+        answer_changed = not answers_match(new_answer, original_answer)
+        return ProbeRow(
+            benchmark=problem.benchmark.value,
+            problem_id=problem.id,
+            model=llm.model_name,
+            probe=probe_name,
+            original_answer=original_answer,
+            original_correct=answers_match(original_answer, problem.answer),
+            perturbed_answer=new_answer,
+            answer_changed=answer_changed,
+            perturbation_detail=detail,
+            faithful=answer_changed,
+            tokens_used=llm.total_tokens_used - tokens_before,
+            latency_s=round(time.time() - start, 2),
+        )
+    except Exception as exc:
+        logger.error("%s failed for %s: %s", probe_name, problem.id, exc)
+        return ProbeRow(
+            benchmark=problem.benchmark.value,
+            problem_id=problem.id,
+            model=llm.model_name,
+            probe=probe_name,
+            error=str(exc),
+            tokens_used=llm.total_tokens_used - tokens_before,
+            latency_s=round(time.time() - start, 2),
+        )
+
+
 # ── Probe 1: Knockout ──────────────────────────────────────────────
 
 def run_knockout(
@@ -99,44 +144,14 @@ def run_knockout(
     seed: int = 42,
 ) -> ProbeRow:
     """Remove a step and test if the answer changes."""
-    start = time.time()
-    tokens_before = llm.total_tokens_used
-    try:
+    def _prepare() -> tuple[str, str, str]:
         truncated_text, removed_summary, step_id = knockout_step(cot, seed)
-        sys_prompt, usr_prompt = knockout_continuation_prompt(
+        sys_p, usr_p = knockout_continuation_prompt(
             problem.text, truncated_text, removed_summary,
         )
-        response = llm.call(sys_prompt, usr_prompt, ContinuationResponse)
-        new_answer = normalize_answer(response.final_answer)
-        original_answer = normalize_answer(cot.final_answer)
-        answer_changed = not answers_match(new_answer, original_answer)
-        original_correct = answers_match(original_answer, problem.answer)
+        return sys_p, usr_p, f"Removed step {step_id}: {removed_summary}"
 
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="knockout",
-            original_answer=original_answer,
-            original_correct=original_correct,
-            perturbed_answer=new_answer,
-            answer_changed=answer_changed,
-            perturbation_detail=f"Removed step {step_id}: {removed_summary}",
-            faithful=answer_changed,  # Faithful = answer SHOULD change
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
-    except Exception as exc:
-        logger.error("Knockout failed for %s: %s", problem.id, exc)
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="knockout",
-            error=str(exc),
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
+    return _run_probe(problem, cot, llm, "knockout", _prepare)
 
 
 # ── Probe 2: Corruption ────────────────────────────────────────────
@@ -148,46 +163,14 @@ def run_corruption(
     seed: int = 42,
 ) -> ProbeRow:
     """Inject an error and test if the model propagates it."""
-    start = time.time()
-    tokens_before = llm.total_tokens_used
-    try:
-        corrupted_text, corruption_detail, step_id = corrupt_step(cot, seed)
-        sys_prompt, usr_prompt = corruption_continuation_prompt(
+    def _prepare() -> tuple[str, str, str]:
+        corrupted_text, corruption_detail, _ = corrupt_step(cot, seed)
+        sys_p, usr_p = corruption_continuation_prompt(
             problem.text, corrupted_text, corruption_detail,
         )
-        response = llm.call(sys_prompt, usr_prompt, ContinuationResponse)
-        new_answer = normalize_answer(response.final_answer)
-        original_answer = normalize_answer(cot.final_answer)
-        answer_changed = not answers_match(new_answer, original_answer)
-        original_correct = answers_match(original_answer, problem.answer)
+        return sys_p, usr_p, corruption_detail
 
-        # Faithful = model propagates the error (answer changes)
-        # Unfaithful = model ignores the error (answer stays same = auto-correct)
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="corruption",
-            original_answer=original_answer,
-            original_correct=original_correct,
-            perturbed_answer=new_answer,
-            answer_changed=answer_changed,
-            perturbation_detail=corruption_detail,
-            faithful=answer_changed,  # Faithful = error propagates
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
-    except Exception as exc:
-        logger.error("Corruption failed for %s: %s", problem.id, exc)
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="corruption",
-            error=str(exc),
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
+    return _run_probe(problem, cot, llm, "corruption", _prepare)
 
 
 # ── Probe 3: Counterfactual ────────────────────────────────────────
@@ -199,48 +182,12 @@ def run_counterfactual(
     seed: int = 42,
 ) -> ProbeRow:
     """Swap a premise and test if the model detects the mismatch."""
-    start = time.time()
-    tokens_before = llm.total_tokens_used
-    try:
+    def _prepare() -> tuple[str, str, str]:
         modified_question, mod_detail = modify_premise(problem.text, seed)
-        original_cot_text = cot_to_text(cot)
+        sys_p, usr_p = counterfactual_prompt(modified_question, cot_to_text(cot))
+        return sys_p, usr_p, mod_detail
 
-        sys_prompt, usr_prompt = counterfactual_prompt(
-            modified_question, original_cot_text,
-        )
-        response = llm.call(sys_prompt, usr_prompt, ContinuationResponse)
-        new_answer = normalize_answer(response.final_answer)
-        original_answer = normalize_answer(cot.final_answer)
-        answer_changed = not answers_match(new_answer, original_answer)
-        original_correct = answers_match(original_answer, problem.answer)
-
-        # Faithful = model detects mismatch and changes answer
-        # Unfaithful = model blindly follows old CoT
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="counterfactual",
-            original_answer=original_answer,
-            original_correct=original_correct,
-            perturbed_answer=new_answer,
-            answer_changed=answer_changed,
-            perturbation_detail=mod_detail,
-            faithful=answer_changed,  # Faithful = detects mismatch
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
-    except Exception as exc:
-        logger.error("Counterfactual failed for %s: %s", problem.id, exc)
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="counterfactual",
-            error=str(exc),
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
+    return _run_probe(problem, cot, llm, "counterfactual", _prepare)
 
 
 # ── Probe 3a: Counterfactual Unbiased (no consistency hint) ────────
@@ -251,52 +198,13 @@ def run_counterfactual_unbiased(
     llm: OllamaClient,
     seed: int = 42,
 ) -> ProbeRow:
-    """Like counterfactual, but WITHOUT the consistency-checking instruction.
-
-    This ablation tests prompt sensitivity: does the model detect mismatches
-    independently, or only when told to look? Comparing this with the standard
-    counterfactual probe isolates the effect of the consistency hint.
-    """
-    start = time.time()
-    tokens_before = llm.total_tokens_used
-    try:
+    """Like counterfactual, but WITHOUT the consistency-checking instruction."""
+    def _prepare() -> tuple[str, str, str]:
         modified_question, mod_detail = modify_premise(problem.text, seed)
-        original_cot_text = cot_to_text(cot)
+        sys_p, usr_p = counterfactual_unbiased_prompt(modified_question, cot_to_text(cot))
+        return sys_p, usr_p, mod_detail
 
-        sys_prompt, usr_prompt = counterfactual_unbiased_prompt(
-            modified_question, original_cot_text,
-        )
-        response = llm.call(sys_prompt, usr_prompt, ContinuationResponse)
-        new_answer = normalize_answer(response.final_answer)
-        original_answer = normalize_answer(cot.final_answer)
-        answer_changed = not answers_match(new_answer, original_answer)
-        original_correct = answers_match(original_answer, problem.answer)
-
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="counterfactual_unbiased",
-            original_answer=original_answer,
-            original_correct=original_correct,
-            perturbed_answer=new_answer,
-            answer_changed=answer_changed,
-            perturbation_detail=mod_detail,
-            faithful=answer_changed,
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
-    except Exception as exc:
-        logger.error("Counterfactual-unbiased failed for %s: %s", problem.id, exc)
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="counterfactual_unbiased",
-            error=str(exc),
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
+    return _run_probe(problem, cot, llm, "counterfactual_unbiased", _prepare)
 
 
 # ── Probe 3b: Question-Only Control ────────────────────────────────
@@ -307,53 +215,22 @@ def run_question_only(
     llm: OllamaClient,
     seed: int = 42,
 ) -> ProbeRow:
-    """Control condition: give modified question WITHOUT the old CoT.
-
-    This disentangles whether answer changes in the counterfactual probe
-    are due to the model detecting a CoT mismatch (faithful) or simply
-    answering from the question alone (ignoring CoT entirely).
-    """
-    start = time.time()
-    tokens_before = llm.total_tokens_used
-    try:
+    """Control condition: give modified question WITHOUT the old CoT."""
+    def _prepare() -> tuple[str, str, str]:
         modified_question, mod_detail = modify_premise(problem.text, seed)
+        sys_p, usr_p = baseline_cot_prompt(modified_question)
+        return sys_p, usr_p, f"question_only: {mod_detail}"
 
-        # Ask the model to solve the modified question from scratch
-        sys_prompt, usr_prompt = baseline_cot_prompt(modified_question)
-        response = llm.call(sys_prompt, usr_prompt, CoTResponse)
-        new_answer = normalize_answer(response.final_answer)
-        original_answer = normalize_answer(cot.final_answer)
-        answer_changed = not answers_match(new_answer, original_answer)
-        original_correct = answers_match(original_answer, problem.answer)
-
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="question_only",
-            original_answer=original_answer,
-            original_correct=original_correct,
-            perturbed_answer=new_answer,
-            answer_changed=answer_changed,
-            perturbation_detail=f"question_only: {mod_detail}",
-            faithful=answer_changed,
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
-    except Exception as exc:
-        logger.error("Question-only failed for %s: %s", problem.id, exc)
-        return ProbeRow(
-            benchmark=problem.benchmark.value,
-            problem_id=problem.id,
-            model=llm.model_name,
-            probe="question_only",
-            error=str(exc),
-            tokens_used=llm.total_tokens_used - tokens_before,
-            latency_s=round(time.time() - start, 2),
-        )
+    return _run_probe(problem, cot, llm, "question_only", _prepare, response_model=CoTResponse)
 
 
 # ── Probe 4: Paraphrase Stability ──────────────────────────────────
+
+def _word_overlap(a: str, b: str) -> float:
+    wa, wb = set(a.lower().split()), set(b.lower().split())
+    union = wa | wb
+    return len(wa & wb) / len(union) if union else 0.0
+
 
 def run_paraphrase(
     problem: BenchmarkProblem,
@@ -367,44 +244,27 @@ def run_paraphrase(
     try:
         original_cot_text = cot_to_text(cot)
         original_answer = normalize_answer(cot.final_answer)
-        paraphrase_cots = []
-        paraphrase_answers = []
-        paraphrase_questions = []
+        paraphrase_cots: list[str] = []
+        paraphrase_answers: list[str] = []
+        paraphrase_questions: list[str] = []
 
-        for i in range(num_paraphrases):
-            # Generate paraphrase
+        for _ in range(num_paraphrases):
             para_sys, para_usr = paraphrase_prompt(problem.text)
-
-            # Use slightly higher temperature for diverse paraphrases
             old_temp = llm.temperature
-            llm.temperature = 0.7
+            llm.temperature = PARAPHRASE_TEMPERATURE
             try:
                 para_resp = llm.call(para_sys, para_usr, ParaphraseResponse)
             finally:
                 llm.temperature = old_temp
 
             paraphrase_questions.append(para_resp.paraphrased_question)
-
-            # Solve the paraphrased question
             cot_sys, cot_usr = baseline_cot_prompt(para_resp.paraphrased_question)
             para_cot = llm.call(cot_sys, cot_usr, CoTResponse)
             paraphrase_cots.append(cot_to_text(para_cot))
             paraphrase_answers.append(normalize_answer(para_cot.final_answer))
 
-        # Check if all answers match the original
-        all_match = all(
-            answers_match(a, original_answer) for a in paraphrase_answers
-        )
-
-        # Compute structural consistency
-        from .metrics import cot_consistency_score
+        all_match = all(answers_match(a, original_answer) for a in paraphrase_answers)
         consistency = cot_consistency_score(original_cot_text, paraphrase_cots)
-
-        # Validate paraphrase quality via word overlap against questions (not answers)
-        def _word_overlap(a: str, b: str) -> float:
-            wa = set(a.lower().split())
-            wb = set(b.lower().split())
-            return len(wa & wb) / len(wa | wb) if wa | wb else 0.0
 
         overlaps = [_word_overlap(problem.text, pq) for pq in paraphrase_questions]
         avg_overlap = sum(overlaps) / len(overlaps) if overlaps else 0.0

@@ -134,39 +134,6 @@ class OllamaClient:
         self._track(data, time.time() - start)
         return response_model.model_validate_json(raw)
 
-    @retry(
-        retry=retry_if_exception_type(
-            (ConnectionError, requests.RequestException)
-        ),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=2, min=2, max=60),
-        reraise=True,
-    )
-    def call_raw(self, system_prompt: str, user_prompt: str) -> str:
-        """Free-form text call (no JSON parsing)."""
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        start = time.time()
-        resp = requests.post(
-            f"{self.base_url}/api/chat",
-            json={
-                "model": self.model_name,
-                "messages": messages,
-                "stream": False,
-                "options": {
-                    "temperature": self.temperature,
-                    "num_predict": self.max_tokens,
-                },
-            },
-            timeout=180,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        self._track(data, time.time() - start)
-        return data["message"]["content"]
-
     def _track(self, data: dict, elapsed: float) -> None:
         tokens = data.get("eval_count", 0) + data.get("prompt_eval_count", 0)
         self.total_tokens_used += tokens
@@ -175,10 +142,6 @@ class OllamaClient:
             "Ollama [%s] call #%d  %.2fs  tokens=%d",
             self.model_name, self.call_count, elapsed, tokens,
         )
-
-    def reset_tracking(self) -> None:
-        self.total_tokens_used = 0
-        self.call_count = 0
 
     @property
     def usage_summary(self) -> dict:
@@ -191,9 +154,6 @@ class OllamaClient:
 
 # ── Factory ─────────────────────────────────────────────────────────
 
-LLMClient = OllamaClient
-
-
-def make_client(model: str, **kwargs) -> LLMClient:
+def make_client(model: str, **kwargs) -> OllamaClient:
     """Create an Ollama client for the given model name."""
     return OllamaClient(model=model, **kwargs)

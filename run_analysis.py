@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import logging
 from pathlib import Path
 
@@ -29,8 +28,7 @@ import pandas as pd
 import seaborn as sns
 from scipy import stats as scipy_stats
 
-from src.config import FIGURES_DIR, MODELS, RESULTS_DIR
-from src.config import MODELS_SMALL, MODELS_MEDIUM
+from src.config import FIGURES_DIR, MODELS_MEDIUM, MODELS_SMALL, RESULTS_DIR
 from src.metrics import (
     bootstrap_ci,
     bootstrap_gap_test,
@@ -96,11 +94,8 @@ def _dedup_rows(rows: list[dict]) -> list[dict]:
 
 def load_csv_deduped(path: str | Path) -> list[dict]:
     """Load CSV, deduplicate, return list of row dicts (including errors)."""
-    rows: list[dict] = []
     with open(path, newline="") as f:
-        for r in csv.DictReader(f):
-            rows.append(r)
-    return _dedup_rows(rows)
+        return _dedup_rows(list(csv.DictReader(f)))
 
 
 def load_csv_clean(path: str | Path) -> list[dict]:
@@ -110,19 +105,9 @@ def load_csv_clean(path: str | Path) -> list[dict]:
     (from a resumed experiment), removing errors first preserves the
     successful run; deduplicating first would keep Run 2 and lose it.
     """
-    rows: list[dict] = []
     with open(path, newline="") as f:
-        for r in csv.DictReader(f):
-            if r.get("error", "").strip():
-                continue  # remove errors first
-            rows.append(r)
-    # then deduplicate
-    seen: dict[tuple, dict] = {}
-    for r in rows:
-        key = (r.get("model", ""), r.get("benchmark", ""),
-               r.get("problem_id", ""))
-        seen[key] = r
-    return list(seen.values())
+        rows = [r for r in csv.DictReader(f) if not r.get("error", "").strip()]
+    return _dedup_rows(rows)
 
 
 def csv_path(model_tag: str, probe: str) -> Path:

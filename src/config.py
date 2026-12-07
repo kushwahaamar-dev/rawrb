@@ -6,7 +6,6 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 RESULTS_DIR = ROOT_DIR / "results"
 FIGURES_DIR = ROOT_DIR / "figures"
-PAPER_DIR = ROOT_DIR / "paper"
 
 RESULTS_DIR.mkdir(exist_ok=True)
 FIGURES_DIR.mkdir(exist_ok=True)
@@ -45,8 +44,6 @@ BENCHMARK_SIZES = {
     "folio": 200,
 }
 
-# ── Incremental save ────────────────────────────────────────────────
-FLUSH_EVERY = 1             # flush CSV after every row (crash safety)
 SEED = 42                   # reproducibility
 
 # ── Probes ──────────────────────────────────────────────────────────

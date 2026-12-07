@@ -23,7 +23,7 @@ import argparse
 import csv
 import json
 import logging
-import time
+import zlib
 from pathlib import Path
 
 from tqdm import tqdm
@@ -32,7 +32,6 @@ import src.config as _cfg
 from src.config import (
     BENCHMARK_SIZES,
     DEFAULT_MODEL,
-    FLUSH_EVERY,
     MODELS,
     NUM_PARAPHRASES,
     PROBE_NAMES,
@@ -294,9 +293,8 @@ def run_probe_phase(
             if probe_name == "paraphrase":
                 result = probe_fn(problem, cot, llm, num_paraphrases=NUM_PARAPHRASES)
             else:
-                # Use a problem-specific seed for perturbation diversity
-                # while remaining deterministic per problem
-                problem_seed = _cfg.SEED + hash(problem_id) % 100000
+                # Use a deterministic problem-specific seed for perturbation diversity
+                problem_seed = _cfg.SEED + (zlib.crc32(problem_id.encode()) % 100000)
                 result = probe_fn(problem, cot, llm, seed=problem_seed)
 
             # Capture qualitative exemplars for non-paraphrase probes
