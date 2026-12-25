@@ -467,6 +467,13 @@ def generate_stats_tables(dfs: dict[str, pd.DataFrame]) -> None:
     all_p: list[float] = []
     p_idx: list[int] = []
 
+    # First baseline row per (model, benchmark, problem), so the probe loops below look it up
+    # instead of masking the whole baseline frame once per probe row.
+    baseline_correct: dict[tuple, bool] = {}
+    for m, b, pid, c in zip(baseline["model"], baseline["benchmark"],
+                            baseline["problem_id"], baseline["correct"]):
+        baseline_correct.setdefault((m, b, pid), bool(c))
+
     for model in baseline["model"].unique():
         for bench in baseline["benchmark"].unique():
             row: dict = {"Model": safe_model_name(model),
@@ -501,14 +508,9 @@ def generate_stats_tables(dfs: dict[str, pd.DataFrame]) -> None:
                 if df is None: continue
                 pm = (df["model"] == model) & (df["benchmark"] == bench)
                 for _, pr in df.loc[pm].iterrows():
-                    bm = ((baseline["model"] == model)
-                          & (baseline["problem_id"] == pr["problem_id"])
-                          & (baseline["benchmark"] == bench))
-                    if bm.sum() > 0:
-                        if bool(baseline.loc[bm, "correct"].iloc[0]):
-                            fc.append(bool(pr["faithful"]))
-                        else:
-                            fi.append(bool(pr["faithful"]))
+                    correct = baseline_correct.get((model, bench, pr["problem_id"]))
+                    if correct is not None:
+                        (fc if correct else fi).append(bool(pr["faithful"]))
             row["Faith.|Correct"] = f"{np.mean(fc):.1%}" if fc else "-"
             row["Faith.|Incorrect"] = f"{np.mean(fi):.1%}" if fi else "-"
 
@@ -524,11 +526,9 @@ def generate_stats_tables(dfs: dict[str, pd.DataFrame]) -> None:
                 pm = (dfp["model"] == model) & (dfp["benchmark"] == bench)
                 pa, pf = [], []
                 for _, pr in dfp.loc[pm].iterrows():
-                    bm = ((baseline["model"] == model)
-                          & (baseline["problem_id"] == pr["problem_id"])
-                          & (baseline["benchmark"] == bench))
-                    if bm.sum() > 0:
-                        pa.append(bool(baseline.loc[bm, "correct"].iloc[0]))
+                    correct = baseline_correct.get((model, bench, pr["problem_id"]))
+                    if correct is not None:
+                        pa.append(correct)
                         pf.append(bool(pr["faithful"]))
                 if pa:
                     gap, p = bootstrap_gap_test(pa, pf)
